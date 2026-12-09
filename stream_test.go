@@ -377,6 +377,69 @@ func TestStreamWithholdsAfterSubscribe(t *testing.T) {
 	}
 }
 
+// TestStreamResubscribesAfterAccountSwitch replays what a gateway shared with
+// a second program does. On 2026-12-08 at 20:08:10.303Z that program selected
+// an account (POST /iserver/account). The last market-data frame on this
+// library's socket had arrived 211 ms earlier, and none followed until the
+// next renewal minutes later, though the socket stayed open. The gateway
+// announces each selection with an "act" frame, and the selections come in
+// pairs: select, read, restore. The stream must answer a pair with one round
+// of subscribes, sent only after the wait, and must still withhold the first
+// frames the gateway sends in reply.
+func TestStreamResubscribesAfterAccountSwitch(t *testing.T) {
+	t.Parallel()
+
+	const act = `{"topic":"act","args":{"selectedAccount":"U0000001","accounts":["U0000001","U0000002"]}}`
+	const wait = 200 * time.Millisecond
+
+	gateway, srv := newScriptedGateway(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	clock := newSettleClock()
+	stream, err := New(srv.URL).dialStreamSettle(ctx, clock.now, wait)
+	if err != nil {
+		t.Fatalf("dialStreamSettle: %v", err)
+	}
+	defer stream.Close()
+
+	conids := []int{111, 222}
+	for _, conid := range conids {
+		if err := stream.SubscribeMarketData(conid, FieldLastPrice); err != nil {
+			t.Fatal(err)
+		}
+	}
+	drainSubscribes(t, ctx, gateway.subscribes, conids)
+	clock.advance(time.Hour)
+	gateway.send(t, ctx, `{"topic":"smd+111","conid":111,"31":"1.5"}`)
+	awaitLast(t, ctx, stream, 111, 1.5)
+
+	sent := time.Now()
+	gateway.send(t, ctx, act)
+	gateway.send(t, ctx, act)
+	drainSubscribes(t, ctx, gateway.subscribes, conids)
+	if elapsed := time.Since(sent); elapsed < wait {
+		t.Errorf("re-subscribed %v after the first notice, want no sooner than %v", elapsed, wait)
+	}
+	if got := stream.AccountSwitches(); got != 2 {
+		t.Errorf("AccountSwitches() = %d, want 2", got)
+	}
+
+	// One round for the pair, not one per notice.
+	select {
+	case conid := <-gateway.subscribes:
+		t.Errorf("a second round of subscribes followed the pair (conid %d)", conid)
+	case <-time.After(3 * wait):
+	}
+
+	// The re-subscribe opened the settle window like any other subscribe.
+	gateway.send(t, ctx, `{"topic":"smd+111","conid":111,"31":"7223.85"}`)
+	awaitWithheld(t, ctx, stream, 1)
+	clock.advance(subscribeSettle)
+	gateway.send(t, ctx, `{"topic":"smd+111","conid":111,"31":"1.6"}`)
+	awaitLast(t, ctx, stream, 111, 1.6)
+}
+
 // TestStreamUnsubscribeEndsTheWindow checks that a conid the caller
 // unsubscribed is not tracked forever: its window is forgotten with it.
 func TestStreamUnsubscribeEndsTheWindow(t *testing.T) {

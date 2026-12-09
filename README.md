@@ -109,6 +109,22 @@ reconnect attempts, pass one that lives as long as you want the stream (e.g. a
 `context.Context` you cancel at shutdown), not a short per-request context. The
 loop exits only when you call `stream.Close()` or that context is cancelled.
 
+Selecting an account on the gateway (`POST /iserver/account`, from this client
+or from any other program using the same gateway) silently ends every
+market-data subscription on the session. The socket stays open and keeps
+answering keep-alives; the data just stops. The gateway announces each
+selection with an `act` frame, and the stream re-sends every subscription 8
+seconds after the last one it sees. The wait is because a program that reads
+one account's data selects it and then restores the earlier selection a few
+seconds later, and a subscribe sent between the two would be ended by the
+second. `(*Stream).AccountSwitches` counts the notices. If it keeps growing,
+another program is switching accounts on your gateway, and the stream is
+silent for at least 18 seconds each time: the wait plus the settle window. Two
+programs on one gateway also share its subscriptions, so one program's
+subscribe to a conid can put a wrong first frame on the other's socket, where
+no settle window covers it; check a streamed price against the last one you
+trusted before acting on a large jump.
+
 ### Market-data lines
 
 IBKR allows roughly 100 concurrent market-data lines per account. The limit is

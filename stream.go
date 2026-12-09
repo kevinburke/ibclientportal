@@ -69,7 +69,31 @@ const (
 	// seconds after it; the other five looked like real quotes. Nothing in a
 	// bad frame marks it: the topic, conid and timestamp are all the right
 	// contract's.
+	//
+	// The window only knows about this Stream's own subscribes. A gateway
+	// keeps one subscription per conid for the whole session, so when two
+	// programs share a gateway, one program's subscribe to a conid can put a
+	// wrong frame on the other's socket, and nothing here withholds it. In
+	// those four days that happened twice on one conid both programs watched.
 	subscribeSettle = 10 * time.Second
+
+	// accountSwitchSettle is how long after the gateway's last
+	// account-selection notice (an "act" frame) the Stream waits before it
+	// re-sends every subscription. Selecting an account (POST
+	// /iserver/account, from any client of the gateway) silently ends every
+	// "smd" subscription on the session: the socket stays open and keeps
+	// answering "tic", but no market data arrives until the next subscribe.
+	// Measured on one gateway in December 2026: of 7,373 renewal cycles, the
+	// 2,690 with a switch inside delivered 57,498 frames before it and none
+	// more than a second after.
+	//
+	// A program that reads one account's data selects it and then restores
+	// the earlier selection, so switches come in pairs. On that gateway the
+	// two were 5 to 7 seconds apart (99% under 6.9 seconds, 1,971 pairs).
+	// Waiting 8 seconds after the last notice answers a pair with one round
+	// of subscribes instead of two; the first round would be undone by the
+	// second switch before its settle window had even closed.
+	accountSwitchSettle = 8 * time.Second
 
 	// reconnect backoff bounds and the per-attempt connect timeout used by the
 	// supervisor when the connection drops.
@@ -155,7 +179,15 @@ type Stream struct {
 	// tests. Fixed before any goroutine starts.
 	now func() time.Time
 
-	withheld atomic.Uint64 // frames dropped inside a settle window
+	// switchSettle is accountSwitchSettle outside tests. Fixed before any
+	// goroutine starts.
+	switchSettle time.Duration
+	// switched carries one token per burst of "act" frames from dispatch to
+	// renewLoop, which owns the timer that follows it.
+	switched chan struct{}
+
+	withheld        atomic.Uint64 // frames dropped inside a settle window
+	accountSwitches atomic.Uint64 // "act" frames read after the handshake
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -195,7 +227,9 @@ func (c *Client) wsURL() string {
 // connection drops, replaying every active subscription on the new connection.
 // It also renews every active subscription periodically, because the gateway
 // terminates a market-data subscription after 10 minutes even on a healthy
-// connection. The Updates channel stays open across reconnects and is closed
+// connection, and 8 seconds after the gateway reports that an account was
+// selected, because that ends every subscription at once (see
+// AccountSwitches). The Updates channel stays open across reconnects and is closed
 // only when the stream ends: either Close is called or ctx is cancelled.
 // Because ctx governs reconnect attempts too, pass a context that lives as long
 // as you want the stream (for example one you cancel at shutdown), not a short
@@ -214,6 +248,12 @@ func (c *Client) DialStream(ctx context.Context) (*Stream, error) {
 // dialStream is DialStream with the settle window's clock given, so a test
 // can place a frame inside or outside the window without sleeping.
 func (c *Client) dialStream(ctx context.Context, now func() time.Time) (*Stream, error) {
+	return c.dialStreamSettle(ctx, now, accountSwitchSettle)
+}
+
+// dialStreamSettle is dialStream with the wait after an account-selection
+// notice given, so a test does not have to sit through the real one.
+func (c *Client) dialStreamSettle(ctx context.Context, now func() time.Time, switchSettle time.Duration) (*Stream, error) {
 	s := &Stream{
 		client:              c,
 		ctx:                 ctx,
@@ -221,6 +261,8 @@ func (c *Client) dialStream(ctx context.Context, now func() time.Time) (*Stream,
 		subs:                make(map[int][]string),
 		subscribedAt:        make(map[int]time.Time),
 		now:                 now,
+		switchSettle:        switchSettle,
+		switched:            make(chan struct{}, 1),
 		done:                make(chan struct{}),
 		resubscribeInterval: defaultResubscribeInterval,
 	}
@@ -518,10 +560,22 @@ func (s *Stream) Withheld() uint64 {
 	return s.withheld.Load()
 }
 
+// AccountSwitches returns how many account-selection notices ("act" frames)
+// the gateway has sent on this stream since each connection's handshake. It
+// only grows. Every one means some client of the gateway selected an account,
+// which ends all of this stream's market-data subscriptions; the Stream sends
+// them again 8 seconds after the last notice, and delivers nothing in
+// between. A count that keeps growing means another program is switching
+// accounts on the same gateway, and the stream is silent for at least 18
+// seconds (the wait plus the settle window) each time.
+func (s *Stream) AccountSwitches() uint64 {
+	return s.accountSwitches.Load()
+}
+
 // resubscribeAll replays every recorded subscription on the current connection.
-// Called by the supervisor after a successful reconnect and by the renewal
-// timer. Every send opens that conid's settle window, so for the next 10
-// seconds the stream delivers nothing for any subscribed conid.
+// Called by the supervisor after a successful reconnect, by the renewal timer
+// and after an account switch. Every send opens that conid's settle window, so
+// for the next 10 seconds the stream delivers nothing for any subscribed conid.
 func (s *Stream) resubscribeAll() {
 	s.subsMu.Lock()
 	subs := make(map[int][]string, len(s.subs))
@@ -602,15 +656,23 @@ func (s *Stream) heartbeatLoop() {
 	}
 }
 
-// renewLoop periodically re-sends every active subscription so it does not hit
-// the gateway's 10-minute market-data subscription expiry. Re-sending an "smd"
-// request for a still-subscribed conid renews it; the reconnect path in
-// supervise handles connection loss separately, so a renewal that lands during
-// a disconnect is a harmless no-op (the write fails and is retried on
-// reconnect).
+// renewLoop re-sends every active subscription in two cases. Periodically, so
+// a subscription does not hit the gateway's 10-minute market-data expiry:
+// re-sending an "smd" request for a still-subscribed conid renews it. And
+// switchSettle after the gateway's last account-selection notice, which is
+// when the subscriptions that selection ended can be made again and stay made
+// (see accountSwitchSettle); a notice that arrives during the wait restarts
+// it. The reconnect path in supervise handles connection loss separately, so
+// a round that lands during a disconnect is a harmless no-op (the write fails
+// and the reconnect replays everything).
 func (s *Stream) renewLoop() {
 	t := time.NewTicker(s.resubscribeInterval)
 	defer t.Stop()
+	// afterSwitch fires switchSettle after the last notice. It is created
+	// stopped: nothing has been switched yet.
+	afterSwitch := time.NewTimer(time.Hour)
+	afterSwitch.Stop()
+	defer afterSwitch.Stop()
 	for {
 		select {
 		case <-s.done:
@@ -620,20 +682,41 @@ func (s *Stream) renewLoop() {
 		case <-t.C:
 			wsDebugf("renewing subscriptions")
 			s.resubscribeAll()
+		case <-s.switched:
+			afterSwitch.Reset(s.switchSettle)
+		case <-afterSwitch.C:
+			wsDebugf("account switched; re-sending subscriptions")
+			s.resubscribeAll()
+			// Everything was just renewed; the next periodic renewal is a
+			// full interval away, not whatever was left on the ticker.
+			t.Reset(s.resubscribeInterval)
 		}
 	}
 }
 
 // dispatch parses a raw websocket frame and, if it is a market-data update,
-// delivers it on the updates channel. Non-market-data frames (system messages,
-// heartbeats, other topics) are ignored in this SMD-focused implementation. A
-// market-data frame inside its conid's settle window is dropped and counted
-// (or delivered marked, after DeliverUnsettled).
+// delivers it on the updates channel. An account-selection notice ("act")
+// schedules a round of subscribes; the handshake's own "act" never gets here,
+// because awaitEstablished reads it. Other non-market-data frames (system
+// messages, heartbeats, other topics) are ignored in this SMD-focused
+// implementation. A market-data frame inside its conid's settle window is
+// dropped and counted (or delivered marked, after DeliverUnsettled).
 func (s *Stream) dispatch(data []byte) {
 	var envelope struct {
 		Topic string `json:"topic"`
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil {
+		return
+	}
+	if envelope.Topic == "act" {
+		s.accountSwitches.Add(1)
+		wsDebugf("account selection changed on the gateway; subscriptions ended")
+		// One pending token is enough: renewLoop restarts its wait on each,
+		// and a token still unread means the wait has not started.
+		select {
+		case s.switched <- struct{}{}:
+		default:
+		}
 		return
 	}
 	if !strings.HasPrefix(envelope.Topic, "smd+") {

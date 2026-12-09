@@ -1,5 +1,22 @@
 # History
 
+## Unreleased
+
+- The stream now re-sends every subscription 8 seconds after the gateway's last
+  account-selection notice (an `act` frame). Selecting an account with `POST
+  /iserver/account`, from any client of the gateway, silently ends every
+  market-data subscription on the session: the socket stays open and answers
+  keep-alives, and no data arrives until the next subscribe. Before this
+  change that was the next 9-minute renewal. On a gateway shared with a
+  program that selected an account once a minute, the stream delivered for
+  under a minute after each renewal and was silent the rest of the time: of
+  7,373 renewal cycles in four days of logs, the 2,690 with a selection inside
+  delivered 57,498 frames before it and none more than a second after. The
+  wait is 8 seconds because selections come in pairs (select, read, restore)
+  that were 5 to 7 seconds apart on that gateway, and a subscribe sent between
+  the two is ended by the second. `(*Stream).AccountSwitches` counts the
+  notices.
+
 ## 0.11.0 (December 9, 2026)
 
 - The stream now withholds a conid's frames for 10 seconds after every
