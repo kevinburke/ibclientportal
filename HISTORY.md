@@ -1,6 +1,6 @@
 # History
 
-## Unreleased
+## 0.12.0 (December 9, 2026)
 
 - The stream now re-sends every subscription 8 seconds after the gateway's last
   account-selection notice (an `act` frame). Selecting an account with `POST
