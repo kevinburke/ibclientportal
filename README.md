@@ -83,7 +83,18 @@ for update := range stream.Updates() {
 ```
 
 Updates are incremental: the gateway sends only the fields that changed, so
-maintain your own latest-value state per conid. `MarketDataUpdate.Fields` maps
+maintain your own latest-value state per conid, starting from a REST snapshot
+(below) rather than from the stream's first frames. For 10 seconds after every
+subscription message it sends for a conid (your `SubscribeMarketData` call,
+each 9-minute renewal, and the replay after a reconnect) the stream withholds
+that conid's frames, because in that window the gateway can deliver another
+contract's prices under the conid: a stock quoted at an index's level, in a
+frame whose topic, conid and timestamp are all the stock's. In four days of one
+gateway's logs, 737 of the 742 frames more than 5% from their contract's level
+arrived in that window, the latest 5.6 seconds after the subscribe. The
+gateway's opening snapshot of a subscription is among the withheld frames, and
+a change that happens inside a window is not repeated after it.
+`(*Stream).Withheld` counts the dropped frames. `MarketDataUpdate.Fields` maps
 IB numeric field codes (the `Field*` constants) to raw JSON values;
 `String` and `Float` read them regardless of whether IB encoded a given field
 as a JSON string or number.

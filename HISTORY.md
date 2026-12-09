@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- The stream now withholds a conid's frames for 10 seconds after every
+  subscription message it sends for that conid: `SubscribeMarketData`, the
+  9-minute renewal, and the replay after a reconnect. The gateway answers a
+  subscribe by moving the conid to a different internal slot, and the first
+  frames from that slot can carry the prices of whichever contract held it
+  before, under the new contract's own topic and conid. Four days of one
+  gateway's logs (26,089 subscribes, 199 contracts) held 742 frames more than
+  5% from their contract's level: 737 arrived within 10 seconds of a subscribe
+  for the same conid (the latest 5.6 seconds after), mostly as the first or
+  second frame, and 83% matched another subscribed contract's price. The
+  renewal made this a recurring fault, not a startup one: every subscribed
+  contract was exposed every 9 minutes.
+
+  This changes what a caller receives. The gateway's opening snapshot of a
+  subscription is withheld, and later frames carry only changed fields, so take
+  starting values from `(*MarketDataService).Snapshot` and treat the stream as
+  updates to them. A change inside a window is not repeated after it.
+  `(*Stream).Withheld` counts the dropped frames. `(*Stream).DeliverUnsettled`
+  turns the dropping off for a diagnostic that only counts frames
+  (`ibclientportal-mdprobe` uses it) and marks those frames
+  `MarketDataUpdate.Unsettled`.
+
 - Fix `CancelOrder` failing on every real cancel. The live gateway answers a
   cancel with `"order_id"` as a JSON *number*, though it uses a string for the
   same order when placing it, so decoding into a `string` field failed with

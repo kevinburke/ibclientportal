@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -56,6 +57,20 @@ const (
 	// under the 10 minute limit for scheduling and network jitter.
 	defaultResubscribeInterval = 9 * time.Minute
 
+	// subscribeSettle is how long after each "smd" send the Stream withholds
+	// that conid's frames. The gateway answers a subscribe, including the
+	// renewal of a live one, by moving the conid to a different internal slot
+	// (the frame's server_id), and the first frames from that slot can carry
+	// the prices of whichever contract held it before: a stock quoted at an
+	// index's level, under the stock's own topic and conid. Four days of one
+	// gateway's logs (December 2026; 26,089 subscribes, 199 contracts) held 742
+	// frames more than 5% from the contract's own level. 737 of them arrived
+	// within this window of a subscribe for the same conid, the latest 5.6
+	// seconds after it; the other five looked like real quotes. Nothing in a
+	// bad frame marks it: the topic, conid and timestamp are all the right
+	// contract's.
+	subscribeSettle = 10 * time.Second
+
 	// reconnect backoff bounds and the per-attempt connect timeout used by the
 	// supervisor when the connection drops.
 	reconnectMinBackoff = 500 * time.Millisecond
@@ -85,6 +100,11 @@ type MarketDataUpdate struct {
 	// raw JSON values. Values may be JSON strings or numbers depending on the
 	// field; use String or Float to read them without caring which.
 	Fields map[string]json.RawMessage
+	// Unsettled reports that the frame arrived in the settle window after a
+	// subscribe for this conid, when its values may belong to another
+	// contract. It is only ever true on a Stream that DeliverUnsettled was
+	// called on; every other Stream withholds such frames.
+	Unsettled bool
 }
 
 // String returns the value of the given field code as a string, stripping
@@ -125,6 +145,17 @@ type Stream struct {
 
 	subsMu sync.Mutex
 	subs   map[int][]string // conid -> requested fields, replayed on reconnect
+	// subscribedAt is when the last "smd" for each conid was sent; frames for
+	// the conid are withheld until subscribeSettle after it. Guarded by subsMu.
+	subscribedAt map[int]time.Time
+	// deliverUnsettled is set by DeliverUnsettled. Guarded by subsMu.
+	deliverUnsettled bool
+
+	// now is the clock the settle window is measured on: time.Now outside
+	// tests. Fixed before any goroutine starts.
+	now func() time.Time
+
+	withheld atomic.Uint64 // frames dropped inside a settle window
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -172,12 +203,24 @@ func (c *Client) wsURL() string {
 //
 // If SetInsecureSkipVerify was called on the client (typical for the default
 // self-signed localhost gateway), the websocket dial reuses that TLS setting.
+//
+// For subscribeSettle (10 seconds) after every subscription message it sends
+// for a conid, renewals and reconnect replays included, the Stream withholds
+// that conid's frames; see SubscribeMarketData.
 func (c *Client) DialStream(ctx context.Context) (*Stream, error) {
+	return c.dialStream(ctx, time.Now)
+}
+
+// dialStream is DialStream with the settle window's clock given, so a test
+// can place a frame inside or outside the window without sleeping.
+func (c *Client) dialStream(ctx context.Context, now func() time.Time) (*Stream, error) {
 	s := &Stream{
 		client:              c,
 		ctx:                 ctx,
 		updates:             make(chan MarketDataUpdate, 256),
 		subs:                make(map[int][]string),
+		subscribedAt:        make(map[int]time.Time),
+		now:                 now,
 		done:                make(chan struct{}),
 		resubscribeInterval: defaultResubscribeInterval,
 	}
@@ -382,8 +425,24 @@ func (s *Stream) currentConn() *websocket.Conn {
 //
 // The REST prerequisites for market data apply: an authenticated session and a
 // prior call to /iserver/accounts. For derivative contracts, /iserver/secdef
-// search must have been called first. The first update for a contract may be a
-// partial snapshot; subsequent updates are incremental.
+// search must have been called first.
+//
+// The Stream withholds a conid's frames for 10 seconds after each subscription
+// message it sends for that conid: this call, the 9-minute renewal, and the
+// replay after a reconnect. In that window the gateway can deliver another
+// contract's prices under this conid (see subscribeSettle), and nothing in
+// such a frame marks it. Two consequences for the caller:
+//
+//   - The gateway's opening snapshot of a subscription is among the withheld
+//     frames, and later updates carry only the fields that changed. A field
+//     that does not change after the window is never delivered, so take the
+//     starting values from (*MarketDataService).Snapshot and treat the stream
+//     as updates to them.
+//   - A change that happens inside a window is not repeated after it. A
+//     contract that then stays quiet keeps the older value in the caller's
+//     state until the field changes again or the caller re-reads it over REST.
+//
+// Withheld reports how many frames have been dropped this way.
 func (s *Stream) SubscribeMarketData(conid int, fields ...string) error {
 	if len(fields) == 0 {
 		fields = []string{
@@ -406,10 +465,15 @@ func (s *Stream) SubscribeMarketData(conid int, fields ...string) error {
 func (s *Stream) UnsubscribeMarketData(conid int) error {
 	s.subsMu.Lock()
 	delete(s.subs, conid)
+	delete(s.subscribedAt, conid)
 	s.subsMu.Unlock()
 	return s.writeText(fmt.Sprintf("umd+%d+{}", conid))
 }
 
+// sendSubscribe is the only place an "smd" message is written, so it is also
+// the only place a settle window starts. The window is opened before the
+// write: a frame the gateway sends in answer can then never be read ahead of
+// it. A write that fails opens a window nothing arrives in.
 func (s *Stream) sendSubscribe(conid int, fields []string) error {
 	args, err := json.Marshal(struct {
 		Fields []string `json:"fields"`
@@ -417,11 +481,47 @@ func (s *Stream) sendSubscribe(conid int, fields []string) error {
 	if err != nil {
 		return err
 	}
+	s.subsMu.Lock()
+	s.subscribedAt[conid] = s.now()
+	s.subsMu.Unlock()
 	return s.writeText(fmt.Sprintf("smd+%d+%s", conid, args))
 }
 
+// unsettled reports whether a frame for conid arriving now falls inside the
+// settle window of the conid's last subscribe, and whether such frames are
+// delivered (marked) rather than withheld.
+func (s *Stream) unsettled(conid int) (inWindow, deliver bool) {
+	s.subsMu.Lock()
+	defer s.subsMu.Unlock()
+	at, ok := s.subscribedAt[conid]
+	if !ok {
+		return false, s.deliverUnsettled
+	}
+	return s.now().Sub(at) < subscribeSettle, s.deliverUnsettled
+}
+
+// DeliverUnsettled makes the Stream deliver the frames it would otherwise
+// withhold for 10 seconds after each subscribe, with
+// MarketDataUpdate.Unsettled set on them. It is for a diagnostic that counts
+// which contracts the gateway answers at all. Never read a price from an
+// Unsettled update: it may be another contract's.
+func (s *Stream) DeliverUnsettled() {
+	s.subsMu.Lock()
+	s.deliverUnsettled = true
+	s.subsMu.Unlock()
+}
+
+// Withheld returns how many market-data frames the Stream has dropped because
+// they arrived within 10 seconds of a subscribe for their conid. It only
+// grows. On a DeliverUnsettled stream it stays zero.
+func (s *Stream) Withheld() uint64 {
+	return s.withheld.Load()
+}
+
 // resubscribeAll replays every recorded subscription on the current connection.
-// Called by the supervisor after a successful reconnect.
+// Called by the supervisor after a successful reconnect and by the renewal
+// timer. Every send opens that conid's settle window, so for the next 10
+// seconds the stream delivers nothing for any subscribed conid.
 func (s *Stream) resubscribeAll() {
 	s.subsMu.Lock()
 	subs := make(map[int][]string, len(s.subs))
@@ -526,7 +626,9 @@ func (s *Stream) renewLoop() {
 
 // dispatch parses a raw websocket frame and, if it is a market-data update,
 // delivers it on the updates channel. Non-market-data frames (system messages,
-// heartbeats, other topics) are ignored in this SMD-focused implementation.
+// heartbeats, other topics) are ignored in this SMD-focused implementation. A
+// market-data frame inside its conid's settle window is dropped and counted
+// (or delivered marked, after DeliverUnsettled).
 func (s *Stream) dispatch(data []byte) {
 	var envelope struct {
 		Topic string `json:"topic"`
@@ -541,6 +643,12 @@ func (s *Stream) dispatch(data []byte) {
 	if err != nil {
 		return
 	}
+	inWindow, deliver := s.unsettled(conid)
+	if inWindow && !deliver {
+		s.withheld.Add(1)
+		wsDebugf("withheld: conid %d frame inside the settle window", conid)
+		return
+	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return
@@ -552,7 +660,7 @@ func (s *Stream) dispatch(data []byte) {
 	delete(fields, "server_id")
 	delete(fields, "_updated")
 
-	update := MarketDataUpdate{Conid: conid, Topic: envelope.Topic, Fields: fields}
+	update := MarketDataUpdate{Conid: conid, Topic: envelope.Topic, Fields: fields, Unsettled: inWindow}
 	select {
 	case s.updates <- update:
 	case <-s.done:

@@ -295,6 +295,12 @@ func (p *prober) run(ctx context.Context) (*Result, error) {
 	if err != nil {
 		return result, fmt.Errorf("dialing the streaming websocket: %w", err)
 	}
+	// The probe counts which contracts the gateway answers at all, and for a
+	// quiet contract the only frame is the opening snapshot the Stream would
+	// withhold. It trades on none of these prices, which matters: a frame
+	// this soon after a subscribe can carry another contract's values, so
+	// last_price in the report is not a quote to rely on.
+	stream.DeliverUnsettled()
 	t := newTracker()
 	watchDone := make(chan struct{})
 	go func() {
