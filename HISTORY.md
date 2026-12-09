@@ -1,6 +1,6 @@
 # History
 
-## Unreleased
+## 0.11.0 (December 9, 2026)
 
 - The stream now withholds a conid's frames for 10 seconds after every
   subscription message it sends for that conid: `SubscribeMarketData`, the
