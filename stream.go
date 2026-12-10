@@ -52,9 +52,15 @@ const (
 
 	// defaultResubscribeInterval is how often the Stream re-sends every active
 	// market-data subscription to renew it. IBKR terminates an "smd"
-	// subscription after 10 minutes even on a healthy connection; re-sending
-	// before then keeps the data flowing. The value leaves a ~1 minute buffer
-	// under the 10 minute limit for scheduling and network jitter.
+	// subscription even on a healthy connection, and re-sending before then
+	// keeps the data flowing. Measured once, on 2026-12-09: a contract
+	// subscribed and left alone sent frames at full rate until 900.95 seconds
+	// after the subscribe and none after, while one also read over REST every
+	// 5 seconds was still streaming at 30 minutes. So the limit is 15 minutes
+	// (this comment said 10 until then), and a REST snapshot read of the
+	// contract holds it off. The renewal is also the only restart for a stream
+	// that has gone quiet for a reason this package does not detect, which is
+	// why it stays well inside the limit.
 	defaultResubscribeInterval = 9 * time.Minute
 
 	// subscribeSettle is how long after each "smd" send the Stream withholds
@@ -226,7 +232,7 @@ func (c *Client) wsURL() string {
 // After the first connection, the Stream reconnects automatically if the
 // connection drops, replaying every active subscription on the new connection.
 // It also renews every active subscription periodically, because the gateway
-// terminates a market-data subscription after 10 minutes even on a healthy
+// terminates a market-data subscription after 15 minutes even on a healthy
 // connection, and 8 seconds after the gateway reports that an account was
 // selected, because that ends every subscription at once (see
 // AccountSwitches). The Updates channel stays open across reconnects and is closed
@@ -657,7 +663,7 @@ func (s *Stream) heartbeatLoop() {
 }
 
 // renewLoop re-sends every active subscription in two cases. Periodically, so
-// a subscription does not hit the gateway's 10-minute market-data expiry:
+// a subscription does not hit the gateway's 15-minute market-data expiry:
 // re-sending an "smd" request for a still-subscribed conid renews it. And
 // switchSettle after the gateway's last account-selection notice, which is
 // when the subscriptions that selection ended can be made again and stay made
