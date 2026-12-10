@@ -54,7 +54,7 @@ const (
 	// market-data subscription to renew it. IBKR terminates an "smd"
 	// subscription even on a healthy connection, and re-sending before then
 	// keeps the data flowing. Measured once, on 2026-12-09: a contract
-	// subscribed and left alone sent frames at full rate until 900.95 seconds
+	// subscribed and left alone sent frames at full rate until 899.97 seconds
 	// after the subscribe and none after, while one also read over REST every
 	// 5 seconds was still streaming at 30 minutes. So the limit is 15 minutes
 	// (this comment said 10 until then), and a REST snapshot read of the
